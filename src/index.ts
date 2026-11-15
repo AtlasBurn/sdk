@@ -52,7 +52,7 @@ export interface AtlasBurnMetadata {
   sdkVersion?: string;
 }
 
-const SDK_VERSION = "1.11.4";
+const SDK_VERSION = "1.11.5";
 
 /**
  * I1 — hosts auto-detected by the fetch patch. `url.includes(p)` match, so these
@@ -206,6 +206,21 @@ function extractPromptText(body: any): string {
  * body, the extracted prompt text, and whether injection happened. Pure +
  * exported so tests and other transports can reuse it. Fails open.
  */
+/**
+ * `stream_options.include_usage` belongs to the Chat Completions and legacy
+ * Completions APIs ONLY. The Responses API (`/v1/responses`, the OpenAI Agents SDK's
+ * default) defines no such option — its `stream_options` accepts only
+ * `include_obfuscation` — and already reports usage on the final `response.completed`
+ * event. Injecting there alters a request with a parameter OpenAI does not define
+ * (Law 2: never risk the host's call), so injection is limited to these paths.
+ * Works for OpenAI, Azure OpenAI deployments and the proxy's `/openai/...` routes.
+ */
+export function supportsStreamUsageOption(urlOrPath: string): boolean {
+  let path = urlOrPath || '';
+  try { path = new URL(urlOrPath).pathname; } catch { path = path.split('?')[0]; }
+  return /\/(chat\/)?completions\/?$/.test(path);
+}
+
 export function injectStreamUsage(bodyText: string): { body: string; promptText: string; injected: boolean } {
   try {
     if (!bodyText || bodyText.trimStart()[0] !== '{') return { body: bodyText, promptText: '', injected: false };
@@ -248,7 +263,9 @@ export interface TokenUsage {
 
 export function extractTokenUsage(obj: any): TokenUsage {
   if (!obj || typeof obj !== 'object') return { prompt: 0, completion: 0 };
-  const u = obj.usage || obj.message?.usage || obj.usageMetadata || {};
+  // `response.usage`: OpenAI Responses API stream events (`response.completed`,
+  // `response.incomplete`) nest the whole response — usage and model included.
+  const u = obj.usage || obj.message?.usage || obj.response?.usage || obj.usageMetadata || {};
   const nested = u.billed_units || u.tokens || obj.meta?.billed_units || obj.meta?.tokens || {};
   const num = (v: any) => (typeof v === 'number' && isFinite(v) && v > 0 ? v : 0);
   const cacheRead = num(u.cache_read_input_tokens);
@@ -702,7 +719,9 @@ export function initAtlasBurnAuto(options: AtlasBurnSDKOptions) {
     // Azure OpenAI), which is guaranteed to support stream_options. Other
     // OpenAI-compatible providers rely on emitted usage or the estimate fallback —
     // we never risk breaking their request by injecting an unsupported field.
-    if (url.includes("api.openai.com") || url.includes("openai.azure.com")) {
+    // Chat Completions / Completions only — never the Responses API (see
+    // supportsStreamUsageOption), which reports usage on its own.
+    if ((url.includes("api.openai.com") || url.includes("openai.azure.com")) && supportsStreamUsageOption(url)) {
       const ensured = await ensureOpenAIStreamUsage(args);
       fetchArgs = ensured.args;
       promptText = ensured.promptText;
@@ -766,6 +785,7 @@ export function initAtlasBurnAuto(options: AtlasBurnSDKOptions) {
                   const json = JSON.parse(dataStr);
                   if (json.model) finalModel = json.model;
                   if (json.message?.model) finalModel = json.message.model; // Anthropic message_start
+                  if (json.response?.model) finalModel = json.response.model; // OpenAI Responses API events
                   if (json.modelVersion) finalModel = json.modelVersion;
                   finalTokens = mergeTokenUsage(finalTokens, extractTokenUsage(json));
                   // Accumulate streamed content for the estimate fallback (chat delta,

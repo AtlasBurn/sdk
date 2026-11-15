@@ -96,6 +96,16 @@ export declare function estimateTokens(text: string): number;
  * body, the extracted prompt text, and whether injection happened. Pure +
  * exported so tests and other transports can reuse it. Fails open.
  */
+/**
+ * `stream_options.include_usage` belongs to the Chat Completions and legacy
+ * Completions APIs ONLY. The Responses API (`/v1/responses`, the OpenAI Agents SDK's
+ * default) defines no such option — its `stream_options` accepts only
+ * `include_obfuscation` — and already reports usage on the final `response.completed`
+ * event. Injecting there alters a request with a parameter OpenAI does not define
+ * (Law 2: never risk the host's call), so injection is limited to these paths.
+ * Works for OpenAI, Azure OpenAI deployments and the proxy's `/openai/...` routes.
+ */
+export declare function supportsStreamUsageOption(urlOrPath: string): boolean;
 export declare function injectStreamUsage(bodyText: string): {
     body: string;
     promptText: string;
