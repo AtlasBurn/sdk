@@ -128,6 +128,11 @@ export declare function injectStreamUsage(bodyText: string): {
  * (only when non-zero) so the server can price them at their own rates.
  * OpenAI and Gemini already include cached tokens in prompt_tokens/promptTokenCount.
  * Anthropic streams put usage on `message_start` under `message.usage`.
+ *
+ * Gemini thinking: `candidatesTokenCount` EXCLUDES the model's thinking tokens, which
+ * come separately as `thoughtsTokenCount` and are billed at the output rate. They are
+ * added to `completion` so the cost matches the bill (OpenAI's completion_tokens and
+ * Anthropic's output_tokens already include their reasoning/thinking tokens).
  */
 export interface TokenUsage {
     prompt: number;

@@ -7,7 +7,7 @@
  * 3. Never leak secrets
  * 4. Always fail silently
  */
-const SDK_VERSION = "1.11.5";
+const SDK_VERSION = "1.11.6";
 /**
  * I1 — hosts auto-detected by the fetch patch. `url.includes(p)` match, so these
  * are substrings (handles regional/subdomain variants like
@@ -204,9 +204,10 @@ export function extractTokenUsage(obj) {
     const cacheRead = num(u.cache_read_input_tokens);
     const cacheWrite = num(u.cache_creation_input_tokens);
     const cacheWrite1h = Math.min(cacheWrite, num(u.cache_creation?.ephemeral_1h_input_tokens));
+    const thoughts = num(u.thoughtsTokenCount); // Gemini thinking, billed as output
     const out = {
         prompt: num(u.prompt_tokens ?? u.input_tokens ?? u.promptTokenCount ?? nested.input_tokens) + cacheRead + cacheWrite,
-        completion: num(u.completion_tokens ?? u.output_tokens ?? u.candidatesTokenCount ?? nested.output_tokens),
+        completion: num(u.completion_tokens ?? u.output_tokens ?? u.candidatesTokenCount ?? nested.output_tokens) + thoughts,
     };
     if (cacheRead)
         out.cacheRead = cacheRead;

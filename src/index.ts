@@ -52,7 +52,7 @@ export interface AtlasBurnMetadata {
   sdkVersion?: string;
 }
 
-const SDK_VERSION = "1.11.5";
+const SDK_VERSION = "1.11.6";
 
 /**
  * I1 — hosts auto-detected by the fetch patch. `url.includes(p)` match, so these
@@ -252,6 +252,11 @@ export function injectStreamUsage(bodyText: string): { body: string; promptText:
  * (only when non-zero) so the server can price them at their own rates.
  * OpenAI and Gemini already include cached tokens in prompt_tokens/promptTokenCount.
  * Anthropic streams put usage on `message_start` under `message.usage`.
+ *
+ * Gemini thinking: `candidatesTokenCount` EXCLUDES the model's thinking tokens, which
+ * come separately as `thoughtsTokenCount` and are billed at the output rate. They are
+ * added to `completion` so the cost matches the bill (OpenAI's completion_tokens and
+ * Anthropic's output_tokens already include their reasoning/thinking tokens).
  */
 export interface TokenUsage {
   prompt: number;
@@ -271,9 +276,10 @@ export function extractTokenUsage(obj: any): TokenUsage {
   const cacheRead = num(u.cache_read_input_tokens);
   const cacheWrite = num(u.cache_creation_input_tokens);
   const cacheWrite1h = Math.min(cacheWrite, num(u.cache_creation?.ephemeral_1h_input_tokens));
+  const thoughts = num(u.thoughtsTokenCount); // Gemini thinking, billed as output
   const out: TokenUsage = {
     prompt: num(u.prompt_tokens ?? u.input_tokens ?? u.promptTokenCount ?? nested.input_tokens) + cacheRead + cacheWrite,
-    completion: num(u.completion_tokens ?? u.output_tokens ?? u.candidatesTokenCount ?? nested.output_tokens),
+    completion: num(u.completion_tokens ?? u.output_tokens ?? u.candidatesTokenCount ?? nested.output_tokens) + thoughts,
   };
   if (cacheRead) out.cacheRead = cacheRead;
   if (cacheWrite) out.cacheWrite = cacheWrite;
