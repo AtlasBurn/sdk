@@ -7,7 +7,7 @@
  * 3. Never leak secrets
  * 4. Always fail silently
  */
-const SDK_VERSION = "1.11.6";
+const SDK_VERSION = "1.11.7";
 /**
  * I1 — hosts auto-detected by the fetch patch. `url.includes(p)` match, so these
  * are substrings (handles regional/subdomain variants like
@@ -201,20 +201,42 @@ export function extractTokenUsage(obj) {
     const u = obj.usage || obj.message?.usage || obj.response?.usage || obj.usageMetadata || {};
     const nested = u.billed_units || u.tokens || obj.meta?.billed_units || obj.meta?.tokens || {};
     const num = (v) => (typeof v === 'number' && isFinite(v) && v > 0 ? v : 0);
+    const tag = (v) => (typeof v === 'string' && /^[a-z0-9_-]{1,24}$/.test(v) ? v : undefined);
+    // Anthropic: input_tokens is only the UNCACHED part; cache reads/writes come separately.
     const cacheRead = num(u.cache_read_input_tokens);
     const cacheWrite = num(u.cache_creation_input_tokens);
     const cacheWrite1h = Math.min(cacheWrite, num(u.cache_creation?.ephemeral_1h_input_tokens));
     const thoughts = num(u.thoughtsTokenCount); // Gemini thinking, billed as output
+    const basePrompt = num(u.prompt_tokens ?? u.input_tokens ?? u.promptTokenCount ?? nested.input_tokens);
+    // Other providers report cached input INSIDE their prompt count (no extra charge to
+    // add, just a cheaper rate for that part): OpenAI / xAI / OpenRouter Chat
+    // `prompt_tokens_details.cached_tokens`, OpenAI Responses `input_tokens_details.cached_tokens`,
+    // Gemini `cachedContentTokenCount`, DeepSeek `prompt_cache_hit_tokens`, Moonshot `cached_tokens`.
+    // Reported as cacheRead (clamped to the prompt) so the server prices it at the cached rate.
+    const includedCached = cacheRead || cacheWrite ? 0 : Math.min(basePrompt, num(u.prompt_tokens_details?.cached_tokens ?? u.input_tokens_details?.cached_tokens ??
+        u.cachedContentTokenCount ?? u.prompt_cache_hit_tokens ?? u.cached_tokens));
     const out = {
-        prompt: num(u.prompt_tokens ?? u.input_tokens ?? u.promptTokenCount ?? nested.input_tokens) + cacheRead + cacheWrite,
+        prompt: basePrompt + cacheRead + cacheWrite,
         completion: num(u.completion_tokens ?? u.output_tokens ?? u.candidatesTokenCount ?? nested.output_tokens) + thoughts,
     };
-    if (cacheRead)
-        out.cacheRead = cacheRead;
+    if (cacheRead || includedCached)
+        out.cacheRead = cacheRead || includedCached;
     if (cacheWrite)
         out.cacheWrite = cacheWrite;
     if (cacheWrite1h)
         out.cacheWrite1h = cacheWrite1h;
+    // Price modifiers the provider reports (short lowercase tags only): Anthropic
+    // `usage.speed` ("fast" = 2x), `usage.inference_geo` ("us" = 1.1x), `usage.service_tier`;
+    // OpenAI `service_tier` ("flex" / "priority" / "fast") on the response object.
+    const speed = tag(u.speed);
+    const serviceTier = tag(u.service_tier ?? obj.service_tier ?? obj.response?.service_tier);
+    const geo = tag(u.inference_geo);
+    if (speed)
+        out.speed = speed;
+    if (serviceTier)
+        out.serviceTier = serviceTier;
+    if (geo)
+        out.geo = geo;
     return out;
 }
 /**
@@ -233,6 +255,11 @@ export function mergeTokenUsage(a, b) {
         if (v)
             out[k] = v;
     }
+    for (const k of ['speed', 'serviceTier', 'geo']) {
+        const v = b[k] || a[k];
+        if (v)
+            out[k] = v;
+    }
     return out;
 }
 /** Wire format for the ingest route: the cache fields are sent only when present. */
@@ -244,6 +271,12 @@ export function usagePayload(t) {
         p.cache_creation_input_tokens = t.cacheWrite;
     if (t.cacheWrite1h)
         p.cache_creation_1h_input_tokens = t.cacheWrite1h;
+    if (t.speed)
+        p.speed = t.speed;
+    if (t.serviceTier)
+        p.service_tier = t.serviceTier;
+    if (t.geo)
+        p.inference_geo = t.geo;
     return p;
 }
 function generateForensicId() {

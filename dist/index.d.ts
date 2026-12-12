@@ -140,6 +140,10 @@ export interface TokenUsage {
     cacheRead?: number;
     cacheWrite?: number;
     cacheWrite1h?: number;
+    /** Price modifiers reported by the provider (see extractTokenUsage). */
+    speed?: string;
+    serviceTier?: string;
+    geo?: string;
 }
 export declare function extractTokenUsage(obj: any): TokenUsage;
 /**
@@ -150,7 +154,7 @@ export declare function extractTokenUsage(obj: any): TokenUsage;
  */
 export declare function mergeTokenUsage(a: TokenUsage, b: TokenUsage): TokenUsage;
 /** Wire format for the ingest route: the cache fields are sent only when present. */
-export declare function usagePayload(t: TokenUsage): Record<string, number>;
+export declare function usagePayload(t: TokenUsage): Record<string, number | string>;
 type GateDecision = {
     blocked: boolean;
     status: string;
