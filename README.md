@@ -72,6 +72,21 @@ initAtlasBurnAuto({ apiKey: process.env.ATLASBURN_KEY, metadata: { featureId: "n
 
 Tagging also scopes guardrails: a loop in one feature slows down only that feature.
 
+## Runs and conditions
+
+Running the same task many times under different conditions? Put each execution in a run and tag its conditions,
+and AtlasBurn shows cost per run. The headers are stripped before the request reaches the provider.
+
+```ts
+import { atlasburnRun, atlasburnTags } from "@atlasburn/sdk";
+
+await anthropic.messages.create(params, { headers: atlasburnRun("run-42", { model: "opus", prompt: "v3" }) });
+await openai.chat.completions.create(params, { headers: atlasburnTags({ kind: "overhead" }) }); // harness overhead
+
+// One run per process:
+initAtlasBurnAuto({ apiKey: process.env.ATLASBURN_KEY, metadata: { runId: process.env.RUN_ID, tags: { env: "staging" } } });
+```
+
 ## Supported providers
 
 Detected automatically: **OpenAI, Anthropic, Google Gemini, Vertex AI, Azure OpenAI, AWS Bedrock** (best-effort, via

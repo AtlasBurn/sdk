@@ -50,9 +50,13 @@ export interface AtlasBurnMetadata {
   userTier?: string;  
   environment?: string;
   sdkVersion?: string;
+  /** Default run for every call from this process (e.g. one agent run per process). */
+  runId?: string;
+  /** Default conditions for every call, e.g. { model: "opus", prompt: "v2", env: "staging" }. */
+  tags?: Record<string, string | number | boolean>;
 }
 
-const SDK_VERSION = "1.11.7";
+const SDK_VERSION = "1.12.0";
 
 /**
  * I1 — hosts auto-detected by the fetch patch. `url.includes(p)` match, so these
@@ -664,6 +668,118 @@ export function sanitizeFeatureId(raw: unknown): string | undefined {
   return cleaned || undefined;
 }
 
+/** Request headers that put one AI call in a run and tag it with conditions. Stripped
+ *  by the SDK (and the edge proxy) before the request reaches the provider. */
+export const ATLASBURN_RUN_HEADER = "x-atlasburn-run";
+export const ATLASBURN_TAGS_HEADER = "x-atlasburn-tags";
+export const MAX_TAGS = 10;
+
+/** Normalize a run id: trimmed, max 128 chars, safe characters only. */
+export function sanitizeRunId(raw: unknown): string | undefined {
+  if (typeof raw !== 'string' && typeof raw !== 'number') return undefined;
+  const cleaned = String(raw).trim().slice(0, 128).replace(/[^A-Za-z0-9._:/-]+/g, '-').replace(/^-+|-+$/g, '');
+  return cleaned || undefined;
+}
+
+/**
+ * Normalize tags: at most MAX_TAGS, keys lower-case [a-z0-9_.-] up to 40 chars, values
+ * strings/numbers/booleans as text up to 100 chars without control characters.
+ * Identical rules in the edge proxy and ingest (test-run-tags.ts checks parity).
+ */
+export function sanitizeTags(raw: unknown): Record<string, string> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (Object.keys(out).length >= MAX_TAGS) break;
+    const key = k.trim().toLowerCase();
+    if (!/^[a-z0-9_.-]{1,40}$/.test(key)) continue;
+    if (typeof v !== 'string' && typeof v !== 'number' && typeof v !== 'boolean') continue;
+    const val = String(v).replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 100);
+    if (val) out[key] = val;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+/** Tags as one header value: key=value;key=value (values URL-encoded). */
+export function encodeTags(tags: Record<string, string | number | boolean>): string {
+  const clean = sanitizeTags(tags) || {};
+  return Object.entries(clean).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join(';');
+}
+
+export function decodeTags(header: unknown): Record<string, string> | undefined {
+  if (typeof header !== 'string' || !header) return undefined;
+  const obj: Record<string, string> = {};
+  for (const part of header.slice(0, 4000).split(';')) {
+    const i = part.indexOf('=');
+    if (i <= 0) continue;
+    try { obj[part.slice(0, i)] = decodeURIComponent(part.slice(i + 1)); } catch { /* skip a bad value */ }
+  }
+  return sanitizeTags(obj);
+}
+
+/**
+ * Put a single AI call in a run, with optional conditions, so AtlasBurn can show cost
+ * per run and compare runs by condition. Combine with atlasburnFeature:
+ *
+ *   client.messages.create(params, { headers: { ...atlasburnFeature("research"), ...atlasburnRun("run-42", { model: "opus", prompt: "v3" }) } })
+ *
+ * For one run per process, set `metadata.runId` / `metadata.tags` in `initAtlasBurnAuto`.
+ */
+export function atlasburnRun(runId: string, tags?: Record<string, string | number | boolean>): Record<string, string> {
+  const h: Record<string, string> = {};
+  const id = sanitizeRunId(runId);
+  if (id) h[ATLASBURN_RUN_HEADER] = id;
+  if (tags) { const t = encodeTags(tags); if (t) h[ATLASBURN_TAGS_HEADER] = t; }
+  return h;
+}
+
+/** Tag a single AI call with conditions (no run), e.g. { condition: "baseline", kind: "overhead" }. */
+export function atlasburnTags(tags: Record<string, string | number | boolean>): Record<string, string> {
+  const t = encodeTags(tags);
+  return t ? { [ATLASBURN_TAGS_HEADER]: t } : {};
+}
+
+/**
+ * Read and REMOVE the AtlasBurn headers (feature, run, tags) from outgoing fetch args,
+ * so the provider never sees them. Handles a `Request` input and `init.headers` as
+ * Headers, [k, v][] or a record. Fails OPEN — any error returns the original args.
+ */
+export function takeAtlasBurnHeaders(args: Parameters<typeof fetch>): { args: Parameters<typeof fetch>; featureId?: string; runId?: string; tags?: Record<string, string> } {
+  try {
+    const [input, init] = args;
+    const isRequest = typeof Request !== 'undefined' && input instanceof Request;
+    const names = [ATLASBURN_FEATURE_HEADER, ATLASBURN_RUN_HEADER, ATLASBURN_TAGS_HEADER];
+    const found: Record<string, string | null> = {};
+
+    let initHeaders = init?.headers;
+    if (initHeaders) {
+      const h = new Headers(initHeaders as HeadersInit);
+      if (names.some((n) => h.has(n))) {
+        for (const n of names) if (h.has(n)) { found[n] = h.get(n); h.delete(n); }
+        initHeaders = h;
+      }
+    }
+
+    let newInput = input;
+    if (isRequest && names.some((n) => (input as Request).headers.has(n))) {
+      const h = new Headers((input as Request).headers);
+      for (const n of names) if (h.has(n)) { found[n] = found[n] ?? h.get(n); h.delete(n); }
+      newInput = new Request(input as Request, { headers: h });
+    }
+
+    const out = {
+      featureId: sanitizeFeatureId(found[ATLASBURN_FEATURE_HEADER]),
+      runId: sanitizeRunId(found[ATLASBURN_RUN_HEADER]),
+      tags: decodeTags(found[ATLASBURN_TAGS_HEADER]),
+    };
+    if (newInput === input && initHeaders === init?.headers) return { args, ...out };
+    const newInit = init ? { ...init, headers: initHeaders } : undefined;
+    return { args: (newInit ? [newInput, newInit] : [newInput]) as Parameters<typeof fetch>, ...out };
+  } catch {
+    return { args };
+  }
+}
+
 /**
  * Read and REMOVE the feature header from outgoing fetch args, so the provider never
  * sees it. Handles a `Request` input and `init.headers` as Headers, [k, v][] or a
@@ -711,6 +827,10 @@ export function initAtlasBurnAuto(options: AtlasBurnSDKOptions) {
   // App-wide default feature (metadata.featureId); a per-call x-atlasburn-feature
   // header overrides it. Neither set → the legacy "auto-detect" labels.
   const defaultFeatureId = sanitizeFeatureId(options.metadata?.featureId);
+  // Run + conditions: process defaults (metadata.runId / metadata.tags), overridden per
+  // call by the x-atlasburn-run / x-atlasburn-tags headers (per-call tags merge on top).
+  const defaultRunId = sanitizeRunId(options.metadata?.runId);
+  const defaultTags = sanitizeTags(options.metadata?.tags);
   const wrappedFetch = async (...callArgs: Parameters<typeof fetch>): Promise<Response> => {
     const input = callArgs[0];
     const url = (input instanceof Request ? input.url : input?.toString()) || "";
@@ -718,10 +838,14 @@ export function initAtlasBurnAuto(options: AtlasBurnSDKOptions) {
 
     if (!isAIUrl) return currentFetch(...callArgs);
 
-    // Feature tag: read + strip the header so the provider never sees it.
-    const tagged = takeFeatureHeader(callArgs);
+    // Feature / run / tags: read + strip the headers so the provider never sees them.
+    const tagged = takeAtlasBurnHeaders(callArgs);
     const args = tagged.args;
     const featureId = tagged.featureId || defaultFeatureId;
+    const runId = tagged.runId || defaultRunId;
+    const tags = tagged.tags || defaultTags ? sanitizeTags({ ...(defaultTags || {}), ...(tagged.tags || {}) }) : undefined;
+    // Spread into every captured event; explicit undefined keeps metadata defaults out.
+    const callCtx = { runId, tags };
 
     // Gate check. The ingestor's own HTTP uses ORIGINAL_FETCH, so checkGate never
     // re-enters this wrapper — no recursion flag is needed, and concurrent AI calls
@@ -789,6 +913,7 @@ export function initAtlasBurnAuto(options: AtlasBurnSDKOptions) {
         }
         if (tokens.prompt > 0 || tokens.completion > 0) {
           ingestor.enqueue({
+            ...callCtx,
             model: data.model || data.modelVersion || "detected-model",
             featureId: featureId || "auto-detect",
             latency,
@@ -842,6 +967,7 @@ export function initAtlasBurnAuto(options: AtlasBurnSDKOptions) {
             }
             if (finalTokens.prompt > 0 || finalTokens.completion > 0) {
               ingestor.enqueue({
+                ...callCtx,
                 model: finalModel,
                 featureId: featureId || "auto-detect-stream",
                 latency,
@@ -852,6 +978,7 @@ export function initAtlasBurnAuto(options: AtlasBurnSDKOptions) {
               // applied, or the provider never emits it). Estimate from text and
               // flag the record estimated:true so it's disclosed, never billed as exact.
               ingestor.enqueue({
+                ...callCtx,
                 model: finalModel,
                 featureId: featureId || "auto-detect-stream",
                 latency,

@@ -46,6 +46,10 @@ export interface AtlasBurnMetadata {
     userTier?: string;
     environment?: string;
     sdkVersion?: string;
+    /** Default run for every call from this process (e.g. one agent run per process). */
+    runId?: string;
+    /** Default conditions for every call, e.g. { model: "opus", prompt: "v2", env: "staging" }. */
+    tags?: Record<string, string | number | boolean>;
 }
 /**
  * I1 — hosts auto-detected by the fetch patch. `url.includes(p)` match, so these
@@ -229,6 +233,44 @@ export declare const ATLASBURN_FEATURE_HEADER = "x-atlasburn-feature";
 export declare function atlasburnFeature(featureId: string): Record<string, string>;
 /** Normalize a feature name: trimmed, max 100 chars, safe characters only. */
 export declare function sanitizeFeatureId(raw: unknown): string | undefined;
+/** Request headers that put one AI call in a run and tag it with conditions. Stripped
+ *  by the SDK (and the edge proxy) before the request reaches the provider. */
+export declare const ATLASBURN_RUN_HEADER = "x-atlasburn-run";
+export declare const ATLASBURN_TAGS_HEADER = "x-atlasburn-tags";
+export declare const MAX_TAGS = 10;
+/** Normalize a run id: trimmed, max 128 chars, safe characters only. */
+export declare function sanitizeRunId(raw: unknown): string | undefined;
+/**
+ * Normalize tags: at most MAX_TAGS, keys lower-case [a-z0-9_.-] up to 40 chars, values
+ * strings/numbers/booleans as text up to 100 chars without control characters.
+ * Identical rules in the edge proxy and ingest (test-run-tags.ts checks parity).
+ */
+export declare function sanitizeTags(raw: unknown): Record<string, string> | undefined;
+/** Tags as one header value: key=value;key=value (values URL-encoded). */
+export declare function encodeTags(tags: Record<string, string | number | boolean>): string;
+export declare function decodeTags(header: unknown): Record<string, string> | undefined;
+/**
+ * Put a single AI call in a run, with optional conditions, so AtlasBurn can show cost
+ * per run and compare runs by condition. Combine with atlasburnFeature:
+ *
+ *   client.messages.create(params, { headers: { ...atlasburnFeature("research"), ...atlasburnRun("run-42", { model: "opus", prompt: "v3" }) } })
+ *
+ * For one run per process, set `metadata.runId` / `metadata.tags` in `initAtlasBurnAuto`.
+ */
+export declare function atlasburnRun(runId: string, tags?: Record<string, string | number | boolean>): Record<string, string>;
+/** Tag a single AI call with conditions (no run), e.g. { condition: "baseline", kind: "overhead" }. */
+export declare function atlasburnTags(tags: Record<string, string | number | boolean>): Record<string, string>;
+/**
+ * Read and REMOVE the AtlasBurn headers (feature, run, tags) from outgoing fetch args,
+ * so the provider never sees them. Handles a `Request` input and `init.headers` as
+ * Headers, [k, v][] or a record. Fails OPEN — any error returns the original args.
+ */
+export declare function takeAtlasBurnHeaders(args: Parameters<typeof fetch>): {
+    args: Parameters<typeof fetch>;
+    featureId?: string;
+    runId?: string;
+    tags?: Record<string, string>;
+};
 /**
  * Read and REMOVE the feature header from outgoing fetch args, so the provider never
  * sees it. Handles a `Request` input and `init.headers` as Headers, [k, v][] or a
