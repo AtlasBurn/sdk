@@ -15,6 +15,6 @@
     "skipLibCheck": true,
     "lib": ["ESNext", "DOM", "DOM.Iterable"]
   },
-  "include": ["src/index.ts", "src/cli.ts"],
+  "include": ["src/index.ts", "src/cli.ts", "src/import.ts"],
   "exclude": ["node_modules", "dist"]
 }

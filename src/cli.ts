@@ -10,6 +10,7 @@
  *   abn test     Verify the key + connectivity; sends one real `verification` event
  *   abn status   Show the current guardrail state (active / throttled / suspended)
  *   abn doctor   Environment diagnostics + fixes
+ *   abn import   Bring usage history over from Helicone, Portkey, Langfuse, LiteLLM or a CSV
  *
  * Safety: never writes without a consent + diff prompt, never logs the key,
  * fails safe (does nothing on incompatible runtimes unless explicitly told to).
@@ -23,6 +24,7 @@ import { createInterface } from "node:readline";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { verifyAtlasBurn } from "./index.js";
+import { IMPORT_SOURCES, detectSource, mapRow, readRows, toIso, type ImportEvent, type ImportSource } from "./import.js";
 
 const ENV_VAR = "ATLASBURN_KEY";
 const KEY_PREFIX = "abn_";
@@ -630,6 +632,154 @@ async function cmdInit() {
   console.log(C.dim(`\nDone. Dashboard: ${DASH_URL}`));
 }
 
+// ── import (history from another tool) ───────────────────────────────────────
+/** `--name value` or `--name=value`. */
+function flagValue(name: string): string {
+  const i = args.indexOf(name);
+  if (i >= 0) return (args[i + 1] || "").trim();
+  return (args.find((a) => a.startsWith(`${name}=`)) || "").slice(name.length + 1).trim();
+}
+const IMPORT_VALUE_FLAGS = ["--from", "--feature-from", "--since", "--until", "--days", "--cost"];
+const DAY_MS = 86_400_000;
+/** Raw records are archived after 30 days, so only newer calls can be de-duplicated on a re-run. */
+const SAFE_RERUN_DAYS = 30;
+const usd = (n: number) => `$${n.toFixed(n !== 0 && n < 1 ? 4 : 2)}`;
+
+/** Send one batch; retries 429, 5xx and network failures. Re-sends are safe: ingest skips known ids. */
+async function sendImportBatch(key: string, events: ImportEvent[]) {
+  let last: unknown = 0;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    if (attempt) await new Promise((r) => setTimeout(r, Math.min(1000 * 2 ** (attempt - 1), 8000)));
+    try {
+      const res = await fetch(INGEST_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ apiKey: key, events }),
+      });
+      if (res.ok) return (await res.json()) as { count?: number; duplicates?: number; imported?: { count: number; cost: number; computedCost: number } };
+      last = res.status;
+      if (res.status !== 429 && res.status < 500) break;
+    } catch { last = 0; }
+  }
+  // Ingest answers 403 for an unknown or revoked key; the shared message expects 401.
+  throw Object.assign(new Error("import failed"), { importCode: last === 403 ? 401 : last });
+}
+
+async function cmdImport() {
+  const file = args.slice(1).find((a, i, rest) => !a.startsWith("--") && !IMPORT_VALUE_FLAGS.includes(rest[i - 1]));
+  if (!file) { console.log(bad("Which file? Example: abn import helicone.jsonl")); process.exitCode = 1; return; }
+  if (!fs.existsSync(file)) { console.log(bad(`File not found: ${file}`)); process.exitCode = 1; return; }
+
+  const from = flagValue("--from").toLowerCase();
+  if (from && !IMPORT_SOURCES.includes(from as ImportSource)) {
+    console.log(bad(`--from must be one of: ${IMPORT_SOURCES.join(", ")}`)); process.exitCode = 1; return;
+  }
+  const costMode = flagValue("--cost") || "source";
+  if (costMode !== "source" && costMode !== "atlasburn") { console.log(bad("--cost must be source or atlasburn")); process.exitCode = 1; return; }
+
+  // Window: last 30 days by default, ending an hour ago (the newest calls count as live).
+  const now = Date.now();
+  const dateFlag = (name: string) => { const v = flagValue(name); if (!v) return undefined; const iso = toIso(v); if (!iso) throw new Error(`${name} needs a date like 2026-11-01`); return Date.parse(iso); };
+  const daysRaw = flagValue("--days");
+  const days = daysRaw ? Number(daysRaw) : SAFE_RERUN_DAYS;
+  if (!(days > 0)) { console.log(bad("--days needs a number, for example --days 30")); process.exitCode = 1; return; }
+  const since = dateFlag("--since") ?? now - days * DAY_MS;
+  const until = Math.min(dateFlag("--until") ?? Infinity, now - 60 * 60_000);
+
+  console.log(C.bold("\nAtlasBurn import\n"));
+  console.log(info(`reading ${file} (on this machine; prompts and responses are never sent)`));
+
+  let source = (from || undefined) as ImportSource | undefined;
+  const opts = { featureFrom: flagValue("--feature-from") || undefined, cost: costMode as "source" | "atlasburn" };
+  const skipped: Record<string, number> = {};
+  const skip = (why: string) => { skipped[why] = (skipped[why] || 0) + 1; };
+  const features = new Map<string, number>();
+  const models = new Set<string>();
+  let total = 0, cost = 0, priced = 0, noId = 0, dropped = 0, first = "", lastAt = "", older = 0;
+
+  async function* eventsIn(): AsyncGenerator<ImportEvent> {
+    for await (const row of readRows(file as string)) {
+      if (!source) {
+        source = detectSource(row);
+        if (!source) throw new Error(`Couldn't tell which tool this export is from. Add --from ${IMPORT_SOURCES.join("|")}.`);
+      }
+      const m = mapRow(source, row, opts);
+      if ("skip" in m) { skip(m.skip); continue; }
+      const at = Date.parse(m.event.timestamp);
+      if (at < since) { skip("before the date range"); continue; }
+      if (at > until) { skip("after the date range, or in the last hour"); continue; }
+      dropped += m.droppedPersonal;
+      yield m.event;
+    }
+  }
+
+  // 1. Preview: a full pass over the file, nothing sent.
+  for await (const e of eventsIn()) {
+    total++;
+    if (e.reportedCostUsd !== undefined) { cost += e.reportedCostUsd; priced++; }
+    if (!e.eventId) noId++;
+    if (Date.parse(e.timestamp) < now - SAFE_RERUN_DAYS * DAY_MS) older++;
+    features.set(e.featureId, (features.get(e.featureId) || 0) + 1);
+    models.add(e.model);
+    if (!first || e.timestamp < first) first = e.timestamp;
+    if (e.timestamp > lastAt) lastAt = e.timestamp;
+  }
+  const skips = Object.entries(skipped).map(([k, n]) => `${n} ${k}`).join(", ");
+  if (!total) {
+    console.log(bad(`No calls to import.${skips ? ` Skipped: ${skips}.` : ""}`));
+    process.exitCode = 1; return;
+  }
+  const top = [...features.entries()].sort((a, b) => b[1] - a[1]);
+  console.log(ok(`${total.toLocaleString("en-US")} calls from ${source}, ${first.slice(0, 10)} to ${lastAt.slice(0, 10)} (UTC), ${models.size} model(s)`));
+  if (priced) console.log(info(`cost in the export: ${C.bold(usd(cost))}${priced < total ? ` (${total - priced} calls without a cost are priced by AtlasBurn)` : ""}`));
+  else console.log(info("cost: priced by AtlasBurn from the token counts"));
+  console.log(info(`features: ${top.slice(0, 6).map(([f, n]) => `${f} (${n})`).join(", ")}${top.length > 6 ? `, +${top.length - 6} more` : ""}`));
+  if (skips) console.log(info(`skipped: ${skips}`));
+  if (dropped) console.log(info(`left out ${dropped} value(s) that look like user ids or emails`));
+  if (older) console.log(warn(`${older} call(s) are older than ${SAFE_RERUN_DAYS} days. Import those once only: running it again later would count them twice.`));
+  if (noId) console.log(warn(`${noId} call(s) have no id in the export. Import this file once only.`));
+  console.log(C.dim("  Imported history shows in your reports and monthly token count. It never triggers budgets or guardrails."));
+  if (FLAGS.dryRun) { console.log(warn("--dry-run: nothing sent.")); return; }
+
+  // 2. Key + consent
+  const key = loadKeyFromEnvFiles(detectProject() ?? genericProject());
+  if (!key) { console.log(bad(`No key found. Set ${ENV_VAR} or run \`abn init\` first.`)); process.exitCode = 1; return; }
+  const check = await gateCheck(key);
+  if (!check.ok) { console.log(keyCheckError(check.code)); process.exitCode = 1; return; }
+  if (!(await confirm(`\nSend these ${total.toLocaleString("en-US")} calls to AtlasBurn?`, false))) { console.log(info("Nothing sent.")); return; }
+
+  // 3. Send
+  let sent = 0, stored = 0, duplicates = 0, theirs = 0, ours = 0;
+  const flush = async (batch: ImportEvent[]) => {
+    const r = await sendImportBatch(key, batch);
+    sent += batch.length; stored += r.count || 0; duplicates += r.duplicates || 0;
+    theirs += r.imported?.cost || 0; ours += r.imported?.computedCost || 0;
+    if (process.stdout.isTTY) process.stdout.write(`\r  ${sent.toLocaleString("en-US")} / ${total.toLocaleString("en-US")}`);
+  };
+  for (const k of Object.keys(skipped)) delete skipped[k];
+  try {
+    let batch: ImportEvent[] = [];
+    for await (const e of eventsIn()) {
+      batch.push(e);
+      if (batch.length === 100) { await flush(batch); batch = []; }
+    }
+    if (batch.length) await flush(batch);
+  } catch (e: any) {
+    if (e?.importCode === undefined) throw e;
+    console.log("\n" + keyCheckError(e.importCode, {
+      status: `STATUS: STOPPED · ${sent} OF ${total} SENT`,
+      ...(older || noId ? {} : { recovery: "Run the same command again. Calls already imported are skipped." }),
+    }));
+    process.exitCode = 1; return;
+  }
+  if (process.stdout.isTTY) process.stdout.write("\n");
+  console.log(ok(`${stored.toLocaleString("en-US")} calls imported${duplicates ? `, ${duplicates.toLocaleString("en-US")} already there` : ""}`));
+  if (stored && priced && costMode === "source") {
+    console.log(info(`${source}: ${usd(theirs)}  ·  AtlasBurn's own pricing for the same calls: ${usd(ours)}`));
+  }
+  console.log(C.dim(`\nDashboard: ${DASH_URL}`));
+}
+
 // ── dispatch ─────────────────────────────────────────────────────────────────
 function help() {
   console.log(`${C.bold("abn")} — AtlasBurn CLI
@@ -638,9 +788,11 @@ function help() {
   ${C.cyan("abn test")}     Verify key + connectivity (sends one verification event)
   ${C.cyan("abn status")}   Show current guardrail state
   ${C.cyan("abn doctor")}   Environment diagnostics
+  ${C.cyan("abn import")}   Bring history over: abn import <export file> (Helicone, Portkey, Langfuse, LiteLLM, CSV)
 
   Flags: ${C.dim("--dry-run")} (preview, write nothing), ${C.dim("--yes")} (no prompts),
-         ${C.dim("--code <abset_…>")} (one-time setup code from Claude/AtlasBurn MCP), ${C.dim("--proxy")} (Edge Proxy: env only, any language)`);
+         ${C.dim("--code <abset_…>")} (one-time setup code from Claude/AtlasBurn MCP), ${C.dim("--proxy")} (Edge Proxy: env only, any language)
+  Import: ${C.dim("--from <tool>")}, ${C.dim("--days 30")} or ${C.dim("--since <date>")}, ${C.dim("--until <date>")}, ${C.dim("--feature-from <property>")}, ${C.dim("--cost source|atlasburn")}`);
 }
 
 (async () => {
@@ -650,6 +802,7 @@ function help() {
       case "test": await cmdTest(); break;
       case "status": await cmdStatus(); break;
       case "doctor": await cmdDoctor(); break;
+      case "import": await cmdImport(); break;
       case undefined: case "help": case "-h": case "--help": help(); break;
       default: console.log(bad(`Unknown command: ${cmd}`)); help(); process.exitCode = 1;
     }

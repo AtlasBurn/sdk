@@ -56,7 +56,7 @@ export interface AtlasBurnMetadata {
   tags?: Record<string, string | number | boolean>;
 }
 
-const SDK_VERSION = "1.12.0";
+const SDK_VERSION = "1.13.0";
 
 /**
  * I1 — hosts auto-detected by the fetch patch. `url.includes(p)` match, so these

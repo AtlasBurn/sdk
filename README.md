@@ -127,6 +127,18 @@ Bundled with the SDK, run with `npx abn <command>`:
 | `abn test` | Check your key and connection; sends one verification event |
 | `abn status` | Show the current guardrail state: active, throttled or suspended |
 | `abn doctor` | Diagnose your environment and suggest fixes |
+| `abn import <file>` | Bring usage history over from Helicone, Portkey, Langfuse, LiteLLM or a CSV |
+
+### Moving from another tool
+
+```bash
+npx abn import helicone-export.jsonl --dry-run   # shows what would be sent
+npx abn import helicone-export.jsonl             # asks, then imports
+```
+
+The file is read on your machine. Only time, model, token counts, cost, feature and short tags are sent: never prompts,
+responses, keys or user ids. Imported calls show in your reports but never trigger budgets or guardrails. Guide:
+https://docs.atlasburn.com/docs/migrate/
 
 ## Troubleshooting
 

@@ -7,7 +7,7 @@
  * 3. Never leak secrets
  * 4. Always fail silently
  */
-const SDK_VERSION = "1.12.0";
+const SDK_VERSION = "1.13.0";
 /**
  * I1 — hosts auto-detected by the fetch patch. `url.includes(p)` match, so these
  * are substrings (handles regional/subdomain variants like
